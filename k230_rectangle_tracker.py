@@ -41,6 +41,12 @@ DISPLAY_H = 480
 
 # find_rects 的边缘强度门限。误检多就增大，漏检多就减小。
 RECT_THRESHOLD = 12000
+# 640x640 图像先缩小 2 倍再检测，检测像素数降为原来的 1/4。
+# 所有检测结果会映射回原始 640x640 坐标系。
+DETECTION_DOWNSCALE = 2
+DETECTION_RECT_THRESHOLD = max(
+    1000, RECT_THRESHOLD // DETECTION_DOWNSCALE
+)
 MIN_AREA_RATIO = 0.015
 MAX_AREA_RATIO = 0.90
 MAX_RIGHT_ANGLE_COS = 0.28
@@ -126,9 +132,15 @@ def polygon_area(corners):
     return abs(total) * 0.5
 
 
-def rect_geometry(rect):
-    """计算矩形中心、面积、边长比例和直角误差。"""
-    corners = rect.corners()
+def rect_geometry(rect, coordinate_scale=1):
+    """计算几何参数，并把检测坐标映射回原始图像坐标系。"""
+    corners = [
+        (
+            point[0] * coordinate_scale,
+            point[1] * coordinate_scale,
+        )
+        for point in rect.corners()
+    ]
     center_x = sum(point[0] for point in corners) / 4
     center_y = sum(point[1] for point in corners) / 4
     lengths = []
@@ -198,11 +210,11 @@ def nested_border_score(outer, inner):
     return 0
 
 
-def choose_rectangle(rects):
+def choose_rectangle(rects, coordinate_scale=1):
     """选择最可信的矩形，优先选择同心内外边框。"""
     candidates = []
     for rect in rects:
-        geometry = rect_geometry(rect)
+        geometry = rect_geometry(rect, coordinate_scale)
         if valid_candidate(geometry):
             candidates.append(geometry)
     if not candidates:
@@ -319,12 +331,16 @@ try:
         img = sensor.snapshot(chn=CAM_CHN_ID_0)
         capture_done_us = time.ticks_us()
 
-        # 灰度化并轻微降噪，再检测矩形。
+        # 检测图缩小后再滤波；find_rects 只需处理原来 1/4 的像素。
         gray = img.to_grayscale(copy=True)
+        gray.midpoint_pool(DETECTION_DOWNSCALE, DETECTION_DOWNSCALE)
         gray.gaussian(1)
         preprocess_done_us = time.ticks_us()
-        rects = gray.find_rects(threshold=RECT_THRESHOLD)
-        selected, border_pair = choose_rectangle(rects)
+        # 矩形周长随缩小比例下降，检测强度门限也按比例缩放。
+        rects = gray.find_rects(threshold=DETECTION_RECT_THRESHOLD)
+        selected, border_pair = choose_rectangle(
+            rects, DETECTION_DOWNSCALE
+        )
         detect_done_us = time.ticks_us()
 
         stable = False
