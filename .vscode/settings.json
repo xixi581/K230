@@ -4,5 +4,6 @@
     "editor.formatOnSave": false,
     "python.analysis.typeCheckingMode": "off",
     "python.analysis.diagnosticMode": "openFilesOnly",
-    "canmv.baudRate": 115200
+    "canmv.baudRate": 115200,
+    "python.analysis.stubPath": "C:\\Users\\lzy\\.kendryte\\k230_canmv_pylance\\a0345fb247ee5a80\\typings"
 }
