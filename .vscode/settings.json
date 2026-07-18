@@ -1,0 +1,9 @@
+{
+    "files.encoding": "utf8",
+    "files.autoGuessEncoding": true,
+    "editor.formatOnSave": false,
+    "python.analysis.typeCheckingMode": "off",
+    "python.analysis.diagnosticMode": "openFilesOnly",
+    "canmv.baudRate": 115200,
+    "canmv.serialPath": "COM7"
+}
