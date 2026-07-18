@@ -1,24 +1,23 @@
 /*
- * 接收 K230 文本坐标并控制双轴 STEP/DIR 步进电机。
- * K230 每行发送：X=318,Y=241\r\n
+ * K230 rectangle tracker -> 双轴 STEP/DIR 步进电机接收端参考程序。
+ * 适用于有 Serial1 的 Arduino/ESP32/部分 STM32 Arduino Core。
  * 依赖 Arduino Library Manager 中的 AccelStepper。
+ *
+ * 注意：引脚、方向、STEPS_PER_PIXEL_X/Y 必须在自己的机械结构上标定。
  */
 
 #include <AccelStepper.h>
 
 constexpr uint32_t UART_BAUD = 115200;
+constexpr uint8_t FRAME_SIZE = 15;
 constexpr uint8_t X_STEP_PIN = 2;
 constexpr uint8_t X_DIR_PIN = 3;
 constexpr uint8_t Y_STEP_PIN = 4;
 constexpr uint8_t Y_DIR_PIN = 5;
 constexpr uint8_t ENABLE_PIN = 6;
 
-// K230 当前使用 640x480 图像，因此目标中心是 (320, 240)。
-constexpr int16_t TARGET_X = 320;
-constexpr int16_t TARGET_Y = 240;
-
-// 必须根据机械结构标定：画面偏差 1 像素对应多少步。
-// 如果某一轴方向相反，把该轴数值改成负数。
+// 标定值：矩形中心偏差 1 像素时，本轴应移动多少脉冲。
+// 若运动方向相反，只需把对应值改为负数。
 constexpr float STEPS_PER_PIXEL_X = 2.0f;
 constexpr float STEPS_PER_PIXEL_Y = 2.0f;
 constexpr int16_t PIXEL_DEADBAND = 2;
@@ -28,12 +27,22 @@ constexpr uint32_t VISION_TIMEOUT_MS = 350;
 AccelStepper motorX(AccelStepper::DRIVER, X_STEP_PIN, X_DIR_PIN);
 AccelStepper motorY(AccelStepper::DRIVER, Y_STEP_PIN, Y_DIR_PIN);
 
-char receiveLine[32];
-uint8_t receiveIndex = 0;
+uint8_t frame[FRAME_SIZE];
+uint8_t frameIndex = 0;
 uint32_t lastValidMs = 0;
+
+int16_t readI16(const uint8_t highByte, const uint8_t lowByte) {
+  return static_cast<int16_t>((static_cast<uint16_t>(highByte) << 8) | lowByte);
+}
 
 long clampLong(long value, long low, long high) {
   return value < low ? low : (value > high ? high : value);
+}
+
+bool checksumOK() {
+  uint8_t checksum = 0;
+  for (uint8_t i = 2; i < 14; ++i) checksum += frame[i];
+  return checksum == frame[14];
 }
 
 void stopSafely() {
@@ -41,16 +50,16 @@ void stopSafely() {
   motorY.moveTo(motorY.currentPosition());
 }
 
-void handleCoordinateLine() {
-  int centerX = 0;
-  int centerY = 0;
+void handleFrame() {
+  if (frame[2] != 0x01 || !checksumOK()) return;
+  const bool valid = (frame[4] & 0x01) != 0;
+  if (!valid) {
+    stopSafely();
+    return;
+  }
 
-  // 只接受完整的 X=数字,Y=数字 格式，其他串口内容会被忽略。
-  if (sscanf(receiveLine, "X=%d,Y=%d", &centerX, &centerY) != 2) return;
-  if (centerX < 0 || centerX >= 640 || centerY < 0 || centerY >= 480) return;
-
-  int16_t dx = centerX - TARGET_X;
-  int16_t dy = centerY - TARGET_Y;
+  int16_t dx = readI16(frame[9], frame[10]);
+  int16_t dy = readI16(frame[11], frame[12]);
   if (abs(dx) <= PIXEL_DEADBAND) dx = 0;
   if (abs(dy) <= PIXEL_DEADBAND) dy = 0;
 
@@ -64,20 +73,17 @@ void handleCoordinateLine() {
   lastValidMs = millis();
 }
 
-void feedByte(char value) {
-  if (value == '\r') return;
-  if (value == '\n') {
-    receiveLine[receiveIndex] = '\0';
-    handleCoordinateLine();
-    receiveIndex = 0;
+void feedByte(uint8_t value) {
+  if (frameIndex == 0 && value != 0xAA) return;
+  if (frameIndex == 1 && value != 0x55) {
+    frameIndex = (value == 0xAA) ? 1 : 0;
+    frame[0] = 0xAA;
     return;
   }
-
-  if (receiveIndex < sizeof(receiveLine) - 1) {
-    receiveLine[receiveIndex++] = value;
-  } else {
-    // 一行过长说明数据格式不正确，丢弃这一行。
-    receiveIndex = 0;
+  frame[frameIndex++] = value;
+  if (frameIndex == FRAME_SIZE) {
+    handleFrame();
+    frameIndex = 0;
   }
 }
 
@@ -95,11 +101,8 @@ void setup() {
 }
 
 void loop() {
-  while (Serial1.available()) feedByte(static_cast<char>(Serial1.read()));
-
-  // K230 识别不到矩形时不会发送坐标；超时后停止旧动作。
+  while (Serial1.available()) feedByte(static_cast<uint8_t>(Serial1.read()));
   if (millis() - lastValidMs > VISION_TIMEOUT_MS) stopSafely();
-
   motorX.run();
   motorY.run();
 }
