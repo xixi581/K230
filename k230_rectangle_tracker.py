@@ -54,6 +54,14 @@ MAX_SINGLE_JUMP_PX = 45
 SEND_INTERVAL_MS = 80
 LOST_SEND_INTERVAL_MS = 250
 
+# 预览不会影响识别频率。降低刷新率可减少 USB 压缩、图像复制和 LCD 传输开销。
+IDE_PREVIEW_EVERY_N_FRAMES = 5
+LCD_PREVIEW_EVERY_N_FRAMES = 3
+
+# 每隔一段时间输出各阶段平均耗时，便于在 K230 上定位实际瓶颈。
+PERF_ENABLED = True
+PERF_REPORT_INTERVAL_MS = 2000
+
 
 sensor = None
 uart = None
@@ -293,42 +301,57 @@ try:
     sequence = 0
     last_send_ms = time.ticks_ms()
     last_lost_send_ms = last_send_ms
+    frame_index = 0
+    perf_last_report_ms = last_send_ms
+    perf_frame_count = 0
+    # capture、preprocess、detect/select、logic/draw、preview、total
+    perf_totals_us = [0, 0, 0, 0, 0, 0]
 
     while True:
         clock.tick()
         os.exitpoint()
+        frame_start_us = time.ticks_us()
+        frame_index += 1
+        send_ide_preview = frame_index % IDE_PREVIEW_EVERY_N_FRAMES == 0
+        show_lcd_preview = frame_index % LCD_PREVIEW_EVERY_N_FRAMES == 0
+        draw_preview = send_ide_preview or show_lcd_preview
+
         img = sensor.snapshot(chn=CAM_CHN_ID_0)
+        capture_done_us = time.ticks_us()
 
         # 灰度化并轻微降噪，再检测矩形。
         gray = img.to_grayscale(copy=True)
         gray.gaussian(1)
+        preprocess_done_us = time.ticks_us()
         rects = gray.find_rects(threshold=RECT_THRESHOLD)
         selected, border_pair = choose_rectangle(rects)
+        detect_done_us = time.ticks_us()
 
         stable = False
         if selected:
             stable, center_x, center_y, quality = update_history(
                 history, selected["cx"], selected["cy"]
             )
-            if border_pair:
-                draw_geometry(img, border_pair[0], (255, 255, 0), 2)
-                draw_geometry(img, border_pair[1], (255, 255, 0), 2)
-            else:
-                draw_geometry(img, selected, (255, 255, 0), 2)
+            if draw_preview:
+                if border_pair:
+                    draw_geometry(img, border_pair[0], (255, 255, 0), 2)
+                    draw_geometry(img, border_pair[1], (255, 255, 0), 2)
+                else:
+                    draw_geometry(img, selected, (255, 255, 0), 2)
 
-            color = (0, 255, 0) if stable else (255, 165, 0)
-            img.draw_cross(
-                int(center_x), int(center_y),
-                color=color, size=18, thickness=3,
-            )
-            img.draw_string_advanced(
-                8, 8, 24,
-                "center=({}, {}) {}".format(
+                color = (0, 255, 0) if stable else (255, 165, 0)
+                img.draw_cross(
                     int(center_x), int(center_y),
-                    "STABLE" if stable else "WAIT",
-                ),
-                color=color,
-            )
+                    color=color, size=18, thickness=3,
+                )
+                img.draw_string_advanced(
+                    8, 8, 24,
+                    "center=({}, {}) {}".format(
+                        int(center_x), int(center_y),
+                        "STABLE" if stable else "WAIT",
+                    ),
+                    color=color,
+                )
 
             if (
                 stable
@@ -346,9 +369,10 @@ try:
                 last_send_ms = time.ticks_ms()
         else:
             history[:] = []
-            img.draw_string_advanced(
-                8, 8, 24, "RECT LOST", color=(255, 0, 0)
-            )
+            if draw_preview:
+                img.draw_string_advanced(
+                    8, 8, 24, "RECT LOST", color=(255, 0, 0)
+                )
 
         # 未稳定时发送无效帧，让接收端停止旧动作。
         if (
@@ -361,26 +385,71 @@ try:
             sequence = (sequence + 1) & 0xFF
             last_lost_send_ms = time.ticks_ms()
 
-        img.draw_cross(
-            TARGET_X, TARGET_Y,
-            color=(255, 0, 255), size=12, thickness=2,
-        )
-        img.draw_string_advanced(
-            8, IMAGE_H - 30, 20,
-            "fps:{:.1f}".format(clock.fps()),
-            color=(0, 255, 255),
-        )
+        if draw_preview:
+            img.draw_cross(
+                TARGET_X, TARGET_Y,
+                color=(255, 0, 255), size=12, thickness=2,
+            )
+            img.draw_string_advanced(
+                8, IMAGE_H - 30, 20,
+                "fps:{:.1f}".format(clock.fps()),
+                color=(0, 255, 255),
+            )
 
-        # 恢复第一次版本的预览顺序：
-        # 先把完整图像发给 IDE，再复制并缩小后显示到 LCD。
-        img.compressed_for_ide()
-        preview = img.to_rgb565(copy=True)
-        preview.midpoint_pool(2, 2)
-        Display.show_image(
-            preview,
-            x=(DISPLAY_W - preview.width()) // 2,
-            y=(DISPLAY_H - preview.height()) // 2,
-        )
+        logic_done_us = time.ticks_us()
+
+        # 识别每帧运行，IDE 和 LCD 仅按设定频率刷新并保持上一幅画面。
+        if send_ide_preview:
+            img.compressed_for_ide()
+        if show_lcd_preview:
+            preview = img.to_rgb565(copy=True)
+            preview.midpoint_pool(2, 2)
+            Display.show_image(
+                preview,
+                x=(DISPLAY_W - preview.width()) // 2,
+                y=(DISPLAY_H - preview.height()) // 2,
+            )
+
+        preview_done_us = time.ticks_us()
+
+        if PERF_ENABLED:
+            perf_totals_us[0] += time.ticks_diff(
+                capture_done_us, frame_start_us
+            )
+            perf_totals_us[1] += time.ticks_diff(
+                preprocess_done_us, capture_done_us
+            )
+            perf_totals_us[2] += time.ticks_diff(
+                detect_done_us, preprocess_done_us
+            )
+            perf_totals_us[3] += time.ticks_diff(
+                logic_done_us, detect_done_us
+            )
+            perf_totals_us[4] += time.ticks_diff(
+                preview_done_us, logic_done_us
+            )
+            perf_totals_us[5] += time.ticks_diff(
+                preview_done_us, frame_start_us
+            )
+            perf_frame_count += 1
+            now_ms = time.ticks_ms()
+            if time.ticks_diff(
+                now_ms, perf_last_report_ms
+            ) >= PERF_REPORT_INTERVAL_MS:
+                averages = [
+                    value // perf_frame_count for value in perf_totals_us
+                ]
+                print(
+                    "perf us capture={} preprocess={} detect={} logic={} "
+                    "preview={} total={} fps={:.1f}".format(
+                        averages[0], averages[1], averages[2],
+                        averages[3], averages[4], averages[5],
+                        clock.fps(),
+                    )
+                )
+                perf_totals_us[:] = [0, 0, 0, 0, 0, 0]
+                perf_frame_count = 0
+                perf_last_report_ms = now_ms
 
 except KeyboardInterrupt as error:
     print("user stopped:", error)
