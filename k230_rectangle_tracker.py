@@ -1,25 +1,16 @@
 # pyright: reportMissingImports=false
-# machine、media.* 是 K230 固件内置模块，Windows 上的 Pylance 找不到它们属于正常现象。
+# machine 和 media.* 是 K230 CanMV 固件内置模块，不是 Windows Python 包。
 
 """
-K230 黑白矩形边框快速识别程序
-================================
+K230 矩形边框/中心识别 + UART2 坐标发送（最初可预览版本）
 
-功能：
-1. 识别白底黑框或黑底白框矩形；
-2. 在画面上绘制矩形边框和中心十字；
-3. 只在识别稳定时，通过 UART2 发送矩形中心坐标；
-4. 串口数据为可直接阅读的 ASCII 文本，例如：X=318,Y=241\r\n
+基础来源：04矩形识别与常见的图像处理.py、10_串口通信.py、
+          12_PID激光点回中_多次计算防误识别.py。
 
-为什么这个版本更快：
-- 摄像头画面保持 640x480，预览仍然清晰；
-- 检测图缩小为 320x240，计算量约为原来的 1/4；
-- 黑白边框对比度高，不再执行耗时的高斯滤波和二值化；
-- 每两帧刷新一次 VS Code Preview/LCD，识别循环不会被显示操作拖慢；
-- 只需连续 3 帧稳定即可输出坐标。
-
-坐标系：左上角 (0, 0)，向右 X 增大，向下 Y 增大。
-640x480 画面的中心为 (320, 240)。
+坐标系：图像左上角为 (0, 0)，向右为 +X，向下为 +Y。
+串口帧：AA 55 01 SEQ STATUS CX_H CX_L CY_H CY_L DX_H DX_L
+        DY_H DY_L QUALITY CHECKSUM，共 15 字节。
+CHECKSUM = 第 3~14 字节之和取低 8 位；STATUS bit0=稳定有效。
 """
 
 import math
@@ -32,72 +23,89 @@ from media.media import MediaManager
 from media.sensor import CAM_CHN_ID_0, Sensor
 
 
-# =====================================================================
-# 1. 用户可以调整的参数
-# =====================================================================
-
-# 摄像头和预览分辨率。640x480 比原来的 640x640 处理更快，也正好铺满常用屏幕高度。
+# --------------------------- 硬件与现场参数 ---------------------------
 IMAGE_W = 640
-IMAGE_H = 480
+IMAGE_H = 640
+TARGET_X = IMAGE_W // 2
+TARGET_Y = IMAGE_H // 2
 
-# 检测图缩小倍数：2 表示用 320x240 做识别，最终坐标仍换算回 640x480。
-PROCESS_DIV = 2
-PROCESS_W = IMAGE_W // PROCESS_DIV
-PROCESS_H = IMAGE_H // PROCESS_DIV
-
-# 矩形边缘强度门限。
-# 黑白边框推荐从 7000 开始；误识别多就增大，漏识别就减小。
-RECT_THRESHOLD = 7000
-
-# 合理矩形占画面的面积范围，用于排除小噪声和画面外框。
-MIN_AREA_RATIO = 0.012
-MAX_AREA_RATIO = 0.88
-
-# 越接近 0 越要求四个角必须是直角；0.30 对轻微透视变形仍有容忍度。
-MAX_RIGHT_ANGLE_COS = 0.30
-
-# 短边/长边的最小值，排除很细的线段，同时允许普通长方形。
-MIN_SHORT_LONG_RATIO = 0.12
-
-# 多帧稳定参数：最近 5 次最多保留 5 个中心，至少 3 次接近才发送。
-FILTER_WINDOW = 5
-MIN_STABLE_SAMPLES = 3
-MAX_CENTER_SPREAD_PX = 6
-MAX_SINGLE_JUMP_PX = 60
-
-# 串口发送间隔。50ms 即最高约 20 次/秒，足够步进电机闭环使用。
-SEND_INTERVAL_MS = 50
-
-# 每隔几帧刷新一次预览。数值越大识别 FPS 越高，但预览看起来越不连续。
-DISPLAY_EVERY_N_FRAMES = 2
-
-# UART2 引脚沿用项目原有代码：IO11=TX，IO12=RX。
+UART_ID = UART.UART2
 UART_TX_PIN = 11
 UART_RX_PIN = 12
 UART_BAUD = 115200
 
-# 本项目原代码使用 ST7701 LCD；如果使用 HDMI，改为 Display.LT9611。
+# 本项目原代码使用 ST7701；若使用 HDMI 改成 Display.LT9611。
 DISPLAY_DEVICE = Display.ST7701
 DISPLAY_W = 800
 DISPLAY_H = 480
+
+# find_rects 的边缘强度门限。误检多就增大，漏检多就减小。
+RECT_THRESHOLD = 12000
+MIN_AREA_RATIO = 0.015
+MAX_AREA_RATIO = 0.90
+MAX_RIGHT_ANGLE_COS = 0.28
+MIN_SHORT_LONG_RATIO = 0.12
+
+# 多帧稳定判据。
+FILTER_WINDOW = 7
+MIN_STABLE_SAMPLES = 5
+MAX_CENTER_SPREAD_PX = 4
+MAX_SINGLE_JUMP_PX = 45
+SEND_INTERVAL_MS = 80
+LOST_SEND_INTERVAL_MS = 250
 
 
 sensor = None
 uart = None
 
 
-# =====================================================================
-# 2. 基础数学函数
-# =====================================================================
+def clamp(value, low, high):
+    """把数值限制在 low 到 high 之间。"""
+    return low if value < low else high if value > high else value
+
 
 def median(values):
-    """求中位数。中位数比平均值更不容易被某一帧误识别拉偏。"""
+    """求中位数，用来抑制偶发误识别。"""
     data = sorted(values)
     count = len(data)
     middle = count // 2
     if count & 1:
         return data[middle]
     return (data[middle - 1] + data[middle]) / 2
+
+
+def signed16_bytes(value):
+    """把有符号数转换成两个大端字节。"""
+    value = int(clamp(round(value), -32768, 32767)) & 0xFFFF
+    return (value >> 8) & 0xFF, value & 0xFF
+
+
+def unsigned16_bytes(value):
+    """把无符号数转换成两个大端字节。"""
+    value = int(clamp(round(value), 0, 65535))
+    return (value >> 8) & 0xFF, value & 0xFF
+
+
+def send_position(seq, valid, cx=0, cy=0, dx=0, dy=0, quality=0):
+    """发送固定 15 字节数据帧。"""
+    cx_h, cx_l = unsigned16_bytes(cx)
+    cy_h, cy_l = unsigned16_bytes(cy)
+    dx_h, dx_l = signed16_bytes(dx)
+    dy_h, dy_l = signed16_bytes(dy)
+    frame = [
+        0xAA, 0x55, 0x01, seq & 0xFF, 0x01 if valid else 0x00,
+        cx_h, cx_l, cy_h, cy_l, dx_h, dx_l, dy_h, dy_l,
+        int(clamp(quality, 0, 100)), 0,
+    ]
+    frame[14] = sum(frame[2:14]) & 0xFF
+    uart.write(bytes(frame))
+
+
+def distance_sq(point1, point2):
+    """计算两点距离的平方。"""
+    dx = point1[0] - point2[0]
+    dy = point1[1] - point2[1]
+    return dx * dx + dy * dy
 
 
 def polygon_area(corners):
@@ -110,217 +118,167 @@ def polygon_area(corners):
     return abs(total) * 0.5
 
 
-def distance_sq(point1, point2):
-    """返回两点距离的平方，避免没有必要的开平方运算。"""
-    dx = point1[0] - point2[0]
-    dy = point1[1] - point2[1]
-    return dx * dx + dy * dy
-
-
-# =====================================================================
-# 3. 矩形几何筛选
-# =====================================================================
-
-def get_rect_geometry(rect):
-    """
-    读取 find_rects 返回的四个角，并计算中心、面积、长宽比和直角误差。
-    这里的坐标属于 320x240 检测图，绘制和发送前会放大两倍。
-    """
+def rect_geometry(rect):
+    """计算矩形中心、面积、边长比例和直角误差。"""
     corners = rect.corners()
     center_x = sum(point[0] for point in corners) / 4
     center_y = sum(point[1] for point in corners) / 4
-    side_lengths = []
+    lengths = []
     max_angle_cos = 0.0
 
     for index in range(4):
         previous = corners[(index - 1) & 3]
         current = corners[index]
         following = corners[(index + 1) & 3]
-
-        # 从当前角点出发的两条边向量。
         ax = previous[0] - current[0]
         ay = previous[1] - current[1]
         bx = following[0] - current[0]
         by = following[1] - current[1]
-
         length_a = math.sqrt(ax * ax + ay * ay)
         length_b = math.sqrt(bx * bx + by * by)
-        if length_a < 2 or length_b < 2:
+        if length_a < 1 or length_b < 1:
             return None
-
-        side_lengths.append(length_b)
-
-        # 两条边垂直时点积为 0，因此余弦绝对值越小越接近直角。
+        lengths.append(length_b)
         angle_cos = abs((ax * bx + ay * by) / (length_a * length_b))
-        if angle_cos > max_angle_cos:
-            max_angle_cos = angle_cos
+        max_angle_cos = max(max_angle_cos, angle_cos)
 
     area = polygon_area(corners)
+    short_side = min(lengths)
+    long_side = max(lengths)
     return {
+        "rect": rect,
         "corners": corners,
         "cx": center_x,
         "cy": center_y,
         "area": area,
-        "short_long_ratio": min(side_lengths) / max(side_lengths),
+        "short_long": short_side / long_side,
         "max_angle_cos": max_angle_cos,
         "magnitude": rect.magnitude(),
     }
 
 
-def is_valid_rectangle(geometry):
-    """判断候选区域在面积、形状和直角三个方面是否像真正的矩形。"""
+def valid_candidate(geometry):
+    """排除太小、太大、过细或不是直角的候选区域。"""
     if geometry is None:
         return False
-    area_ratio = geometry["area"] / (PROCESS_W * PROCESS_H)
+    image_area = IMAGE_W * IMAGE_H
+    area_ratio = geometry["area"] / image_area
     return (
         MIN_AREA_RATIO <= area_ratio <= MAX_AREA_RATIO
-        and geometry["short_long_ratio"] >= MIN_SHORT_LONG_RATIO
+        and geometry["short_long"] >= MIN_SHORT_LONG_RATIO
         and geometry["max_angle_cos"] <= MAX_RIGHT_ANGLE_COS
     )
 
 
-def border_pair_score(first, second):
-    """
-    黑白矩形边框通常会产生一大一小两个同心矩形。
-    若两个候选中心接近、面积比例合理、长宽比相似，就认为它们是同一个边框。
-    """
-    outer, inner = (first, second) if first["area"] >= second["area"] else (second, first)
-    area_ratio = inner["area"] / outer["area"]
-    center_distance = math.sqrt(
+def nested_border_score(outer, inner):
+    """检查两个候选是否是一组同心内外边框。"""
+    if outer["area"] < inner["area"]:
+        outer, inner = inner, outer
+    ratio = inner["area"] / outer["area"]
+    center_gap = math.sqrt(
         (outer["cx"] - inner["cx"]) ** 2 +
         (outer["cy"] - inner["cy"]) ** 2
     )
-    aspect_difference = abs(
-        outer["short_long_ratio"] - inner["short_long_ratio"]
-    )
-
+    scale = math.sqrt(outer["area"])
+    aspect_gap = abs(outer["short_long"] - inner["short_long"])
     if (
-        0.40 <= area_ratio <= 0.94
-        and center_distance <= max(5, math.sqrt(outer["area"]) * 0.06)
-        and aspect_difference < 0.15
+        0.45 <= ratio <= 0.94
+        and center_gap <= max(7, scale * 0.045)
+        and aspect_gap < 0.12
     ):
-        # 加一个很大的基础分，使可靠的内外边框优先于孤立矩形。
         return 1000000 + outer["magnitude"] + inner["magnitude"]
     return 0
 
 
-def choose_best_rectangle(rects):
-    """从所有 find_rects 结果中选择最可信的矩形或黑白内外边框。"""
+def choose_rectangle(rects):
+    """选择最可信的矩形，优先选择同心内外边框。"""
     candidates = []
     for rect in rects:
-        geometry = get_rect_geometry(rect)
-        if is_valid_rectangle(geometry):
+        geometry = rect_geometry(rect)
+        if valid_candidate(geometry):
             candidates.append(geometry)
-
     if not candidates:
         return None, None
 
-    # 如果只识别出一条边，优先选择边缘强且面积较大的矩形。
     selected = max(
         candidates,
-        key=lambda item: item["magnitude"] + item["area"] * 0.04,
+        key=lambda item: item["magnitude"] + item["area"] * 0.03,
     )
-
-    best_pair = None
+    border_pair = None
     best_pair_score = 0
     for first_index in range(len(candidates)):
         for second_index in range(first_index + 1, len(candidates)):
-            score = border_pair_score(candidates[first_index], candidates[second_index])
+            score = nested_border_score(
+                candidates[first_index], candidates[second_index]
+            )
             if score > best_pair_score:
                 best_pair_score = score
-                best_pair = (candidates[first_index], candidates[second_index])
+                border_pair = (
+                    candidates[first_index], candidates[second_index]
+                )
 
-    if best_pair:
-        first, second = best_pair
-        # 内外边框中心取平均，能减小边框厚度、反光造成的单侧位置误差。
-        outer = first if first["area"] >= second["area"] else second
-        selected = dict(outer)
+    if border_pair:
+        first, second = border_pair
+        selected = first if first["area"] >= second["area"] else second
+        selected = dict(selected)
         selected["cx"] = (first["cx"] + second["cx"]) / 2
         selected["cy"] = (first["cy"] + second["cy"]) / 2
-
-    return selected, best_pair
-
-
-# =====================================================================
-# 4. 多帧滤波、绘图和串口发送
-# =====================================================================
-
-def update_center_history(history, center_x, center_y):
-    """
-    连续多帧中心接近时才返回 stable=True。
-    这样可以防止某一帧把背景误认为矩形后立刻发送错误坐标。
-    """
-    if history:
-        if distance_sq((center_x, center_y), history[-1]) > MAX_SINGLE_JUMP_PX ** 2:
-            history[:] = []
-
-    history.append((center_x, center_y))
-    if len(history) > FILTER_WINDOW:
-        history.pop(0)
-
-    if len(history) < MIN_STABLE_SAMPLES:
-        return False, center_x, center_y
-
-    x_values = [point[0] for point in history]
-    y_values = [point[1] for point in history]
-    filtered_x = median(x_values)
-    filtered_y = median(y_values)
-    spread = max(
-        max(x_values) - min(x_values),
-        max(y_values) - min(y_values),
-    )
-    return spread <= MAX_CENTER_SPREAD_PX, filtered_x, filtered_y
+    return selected, border_pair
 
 
-def draw_rectangle(img, geometry, color, thickness=2):
-    """把检测图上的四个角放大回 640x480，然后画到清晰预览图上。"""
+def draw_geometry(img, geometry, color, thickness=3):
+    """在原图上绘制候选矩形的四条边。"""
     corners = geometry["corners"]
     for index in range(4):
         x1, y1 = corners[index]
         x2, y2 = corners[(index + 1) & 3]
         img.draw_line(
-            int(x1 * PROCESS_DIV),
-            int(y1 * PROCESS_DIV),
-            int(x2 * PROCESS_DIV),
-            int(y2 * PROCESS_DIV),
+            x1, y1, x2, y2,
             color=color,
             thickness=thickness,
         )
 
 
-def send_center(center_x, center_y):
-    """
-    只发送可读的中心坐标，例如 X=318,Y=241。
-    串口助手应选择“文本/ASCII 显示”，不要选择 HEX 显示。
-    """
-    message = "X={},Y={}\r\n".format(int(round(center_x)), int(round(center_y)))
-    uart.write(message)
+def update_history(history, center_x, center_y):
+    """通过多帧中值和位置极差判断中心是否稳定。"""
+    if history:
+        last_x, last_y = history[-1]
+        if distance_sq(
+            (center_x, center_y), (last_x, last_y)
+        ) > MAX_SINGLE_JUMP_PX ** 2:
+            history[:] = []
+    history.append((center_x, center_y))
+    if len(history) > FILTER_WINDOW:
+        history.pop(0)
 
+    if len(history) < MIN_STABLE_SAMPLES:
+        return False, center_x, center_y, 0
+    xs = [point[0] for point in history]
+    ys = [point[1] for point in history]
+    filtered_x = median(xs)
+    filtered_y = median(ys)
+    spread = max(max(xs) - min(xs), max(ys) - min(ys))
+    stable = spread <= MAX_CENTER_SPREAD_PX
+    quality = int(clamp(100 - spread * 15, 0, 100)) if stable else 0
+    return stable, filtered_x, filtered_y, quality
 
-# =====================================================================
-# 5. 硬件初始化和主循环
-# =====================================================================
 
 try:
-    print("Fast black-white rectangle tracker starting")
-    print("UART output format: X=320,Y=240")
+    print("K230 rectangle tracker starting")
 
-    # 把 IO11/IO12 复用为 UART2，并设置为 115200 波特率。
+    # UART2：IO11 为 TX，IO12 为 RX。
     fpioa = FPIOA()
     fpioa.set_function(UART_TX_PIN, FPIOA.UART2_TXD)
     fpioa.set_function(UART_RX_PIN, FPIOA.UART2_RXD)
-    uart = UART(UART.UART2, baudrate=UART_BAUD)
+    uart = UART(UART_ID, baudrate=UART_BAUD)
 
-    # 初始化摄像头。RGB565 用于彩色预览，检测时再复制成小尺寸灰度图。
+    # 恢复最初使用的 640x640 摄像头配置。
     sensor = Sensor(width=IMAGE_W, height=IMAGE_H)
     sensor.reset()
     sensor.set_framesize(width=IMAGE_W, height=IMAGE_H)
     sensor.set_pixformat(Sensor.RGB565)
 
-    # 恢复为最初能够正常预览的兼容写法：
-    # 1. Display 开启 to_ide；
-    # 2. 主循环调用 compressed_for_ide()；
-    # 3. LCD 使用缩小后的副本，避免直接显示大图造成卡顿。
+    # 最初可预览版本的显示初始化方式。
     Display.init(
         DISPLAY_DEVICE,
         width=DISPLAY_W,
@@ -329,99 +287,109 @@ try:
     )
     MediaManager.init()
     sensor.run()
-
     clock = time.clock()
-    center_history = []
-    frame_number = 0
+
+    history = []
+    sequence = 0
     last_send_ms = time.ticks_ms()
-    last_fps_print_ms = last_send_ms
+    last_lost_send_ms = last_send_ms
 
     while True:
         clock.tick()
         os.exitpoint()
-        frame_number += 1
-
-        # 第一步：取得一张 640x480 彩色图，保留它用于清晰预览。
         img = sensor.snapshot(chn=CAM_CHN_ID_0)
 
-        # 第二步：复制为灰度图并缩小到 320x240。
-        # 黑白边框已有很强的灰度跳变，因此不需要 gaussian 或 binary。
+        # 灰度化并轻微降噪，再检测矩形。
         gray = img.to_grayscale(copy=True)
-        gray.midpoint_pool(PROCESS_DIV, PROCESS_DIV)
-
-        # 第三步：在小图上检测矩形，计算量约为全尺寸的 1/4。
+        gray.gaussian(1)
         rects = gray.find_rects(threshold=RECT_THRESHOLD)
-        selected, border_pair = choose_best_rectangle(rects)
-        del gray
+        selected, border_pair = choose_rectangle(rects)
 
         stable = False
-        center_x = 0
-        center_y = 0
-
         if selected:
-            # 检测坐标乘 2，换算回用户看到的 640x480 坐标系。
-            measured_x = selected["cx"] * PROCESS_DIV
-            measured_y = selected["cy"] * PROCESS_DIV
-            stable, center_x, center_y = update_center_history(
-                center_history,
-                measured_x,
-                measured_y,
+            stable, center_x, center_y, quality = update_history(
+                history, selected["cx"], selected["cy"]
+            )
+            if border_pair:
+                draw_geometry(img, border_pair[0], (255, 255, 0), 2)
+                draw_geometry(img, border_pair[1], (255, 255, 0), 2)
+            else:
+                draw_geometry(img, selected, (255, 255, 0), 2)
+
+            color = (0, 255, 0) if stable else (255, 165, 0)
+            img.draw_cross(
+                int(center_x), int(center_y),
+                color=color, size=18, thickness=3,
+            )
+            img.draw_string_advanced(
+                8, 8, 24,
+                "center=({}, {}) {}".format(
+                    int(center_x), int(center_y),
+                    "STABLE" if stable else "WAIT",
+                ),
+                color=color,
             )
 
-            # 只在显示帧上绘图，跳过的帧专心用于快速识别。
-            if frame_number % DISPLAY_EVERY_N_FRAMES == 0:
-                if border_pair:
-                    draw_rectangle(img, border_pair[0], (255, 255, 0), 2)
-                    draw_rectangle(img, border_pair[1], (255, 255, 0), 2)
-                else:
-                    draw_rectangle(img, selected, (255, 255, 0), 2)
-
-                # 绿色表示坐标已经稳定，橙色表示仍在累计稳定帧。
-                center_color = (0, 255, 0) if stable else (255, 165, 0)
-                img.draw_cross(
-                    int(center_x),
-                    int(center_y),
-                    color=center_color,
-                    size=16,
-                    thickness=3,
+            if (
+                stable
+                and time.ticks_diff(
+                    time.ticks_ms(), last_send_ms
+                ) >= SEND_INTERVAL_MS
+            ):
+                dx = center_x - TARGET_X
+                dy = center_y - TARGET_Y
+                send_position(
+                    sequence, True,
+                    center_x, center_y, dx, dy, quality,
                 )
+                sequence = (sequence + 1) & 0xFF
+                last_send_ms = time.ticks_ms()
         else:
-            # 本帧没有矩形就清空历史，且不向串口发送任何无效数据。
-            center_history[:] = []
-
-        # 第四步：只有识别稳定且到达发送间隔，才发送一行中心坐标。
-        now_ms = time.ticks_ms()
-        if stable and time.ticks_diff(now_ms, last_send_ms) >= SEND_INTERVAL_MS:
-            send_center(center_x, center_y)
-            last_send_ms = now_ms
-
-        # 每秒只在终端打印一次 FPS，避免频繁 print 降低性能。
-        if time.ticks_diff(now_ms, last_fps_print_ms) >= 1000:
-            print("fps={:.1f}".format(clock.fps()))
-            last_fps_print_ms = now_ms
-
-        # 第五步：恢复最初可以正常预览的图像发送顺序。
-        if frame_number % DISPLAY_EVERY_N_FRAMES == 0:
-            # 把完整图像发送到 CanMV IDE / VS Code Preview。
-            img.compressed_for_ide()
-
-            # 单独复制一张小图供板载 LCD 显示，不修改已经发送到 IDE 的原图。
-            preview = img.to_rgb565(copy=True)
-            preview.midpoint_pool(2, 2)
-            Display.show_image(
-                preview,
-                x=(DISPLAY_W - preview.width()) // 2,
-                y=(DISPLAY_H - preview.height()) // 2,
+            history[:] = []
+            img.draw_string_advanced(
+                8, 8, 24, "RECT LOST", color=(255, 0, 0)
             )
+
+        # 未稳定时发送无效帧，让接收端停止旧动作。
+        if (
+            not stable
+            and time.ticks_diff(
+                time.ticks_ms(), last_lost_send_ms
+            ) >= LOST_SEND_INTERVAL_MS
+        ):
+            send_position(sequence, False)
+            sequence = (sequence + 1) & 0xFF
+            last_lost_send_ms = time.ticks_ms()
+
+        img.draw_cross(
+            TARGET_X, TARGET_Y,
+            color=(255, 0, 255), size=12, thickness=2,
+        )
+        img.draw_string_advanced(
+            8, IMAGE_H - 30, 20,
+            "fps:{:.1f}".format(clock.fps()),
+            color=(0, 255, 255),
+        )
+
+        # 恢复第一次版本的预览顺序：
+        # 先把完整图像发给 IDE，再复制并缩小后显示到 LCD。
+        img.compressed_for_ide()
+        preview = img.to_rgb565(copy=True)
+        preview.midpoint_pool(2, 2)
+        Display.show_image(
+            preview,
+            x=(DISPLAY_W - preview.width()) // 2,
+            y=(DISPLAY_H - preview.height()) // 2,
+        )
 
 except KeyboardInterrupt as error:
-    print("User stopped:", error)
+    print("user stopped:", error)
 except BaseException as error:
-    print("Tracker error:", error)
+    print("tracker error:", error)
 finally:
-    # 无论正常停止还是发生异常，都释放串口、摄像头和显示资源。
     if uart:
         try:
+            send_position(0, False)
             uart.deinit()
         except Exception:
             pass
