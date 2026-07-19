@@ -48,7 +48,11 @@ DETECTION_DOWNSCALE = 2
 DETECTION_RECT_THRESHOLD = max(
     1000, RECT_THRESHOLD // DETECTION_DOWNSCALE
 )
+INNER_RECT_THRESHOLD = max(1000, DETECTION_RECT_THRESHOLD // 2)
+INNER_SEARCH_INSET_PX = 4
+MAX_PAIR_CANDIDATES = 16
 MIN_AREA_RATIO = 0.015
+MIN_INNER_AREA_RATIO = 0.003
 MAX_AREA_RATIO = 0.90
 MAX_RIGHT_ANGLE_COS = 0.28
 MIN_SHORT_LONG_RATIO = 0.12
@@ -174,8 +178,15 @@ def rect_geometry(rect, coordinate_scale=1):
     area = polygon_area(corners)
     short_side = min(lengths)
     long_side = max(lengths)
+    bounds = (
+        min(point[0] for point in corners),
+        min(point[1] for point in corners),
+        max(point[0] for point in corners),
+        max(point[1] for point in corners),
+    )
     return {
         "corners": corners,
+        "bounds": bounds,
         "cx": center_x,
         "cy": center_y,
         "area": area,
@@ -185,14 +196,14 @@ def rect_geometry(rect, coordinate_scale=1):
     }
 
 
-def valid_candidate(geometry):
+def valid_candidate(geometry, min_area_ratio=MIN_AREA_RATIO):
     """排除太小、太大、过细或不是直角的候选区域。"""
     if geometry is None:
         return False
     image_area = IMAGE_W * IMAGE_H
     area_ratio = geometry["area"] / image_area
     return (
-        MIN_AREA_RATIO <= area_ratio <= MAX_AREA_RATIO
+        min_area_ratio <= area_ratio <= MAX_AREA_RATIO
         and geometry["short_long"] >= MIN_SHORT_LONG_RATIO
         and geometry["max_angle_cos"] <= MAX_RIGHT_ANGLE_COS
     )
@@ -209,29 +220,48 @@ def nested_border_score(outer, inner):
     )
     scale = math.sqrt(outer["area"])
     aspect_gap = abs(outer["short_long"] - inner["short_long"])
+    outer_left, outer_top, outer_right, outer_bottom = outer["bounds"]
+    inner_left, inner_top, inner_right, inner_bottom = inner["bounds"]
+    containment_tolerance = max(6, scale * 0.03)
+    contained = (
+        inner_left >= outer_left - containment_tolerance
+        and inner_top >= outer_top - containment_tolerance
+        and inner_right <= outer_right + containment_tolerance
+        and inner_bottom <= outer_bottom + containment_tolerance
+    )
     if (
-        0.45 <= ratio <= 0.94
-        and center_gap <= max(7, scale * 0.045)
-        and aspect_gap < 0.12
+        0.12 <= ratio <= 0.97
+        and center_gap <= max(12, scale * 0.08)
+        and aspect_gap < 0.20
+        and contained
     ):
         return 1000000 + outer["magnitude"] + inner["magnitude"]
     return 0
 
 
-def choose_rectangle(rects, coordinate_scale=1):
+def choose_rectangle(rects, coordinate_scale=1, extra_inner_rects=None):
     """选择最可信的矩形，优先选择同心内外边框。"""
     candidates = []
     for rect in rects:
         geometry = rect_geometry(rect, coordinate_scale)
         if valid_candidate(geometry):
             candidates.append(geometry)
+    if extra_inner_rects:
+        for rect in extra_inner_rects:
+            geometry = rect_geometry(rect, coordinate_scale)
+            if valid_candidate(geometry, MIN_INNER_AREA_RATIO):
+                candidates.append(geometry)
     if not candidates:
         return None, None
 
-    selected = max(
-        candidates,
+    candidates.sort(
         key=lambda item: item["magnitude"] + item["area"] * 0.03,
+        reverse=True,
     )
+    if len(candidates) > MAX_PAIR_CANDIDATES:
+        candidates = candidates[:MAX_PAIR_CANDIDATES]
+
+    selected = candidates[0]
     border_pair = None
     best_pair_score = 0
     for first_index in range(len(candidates)):
@@ -301,6 +331,20 @@ def make_detection_roi(geometry, velocity_x, velocity_y, image_w, image_h):
         max(1, roi_right - roi_x),
         max(1, roi_bottom - roi_y),
     )
+
+
+def make_inner_search_roi(outer, image_w, image_h):
+    """在强外框内部生成低阈值内框补充搜索区域。"""
+    left, top, right, bottom = outer["bounds"]
+    scale = DETECTION_DOWNSCALE
+    inset = max(1, INNER_SEARCH_INSET_PX // scale)
+    roi_x = max(0, int(left // scale) + inset)
+    roi_y = max(0, int(top // scale) + inset)
+    roi_right = min(image_w, int((right + scale - 1) // scale) - inset)
+    roi_bottom = min(image_h, int((bottom + scale - 1) // scale) - inset)
+    if roi_right - roi_x < 8 or roi_bottom - roi_y < 8:
+        return None
+    return roi_x, roi_y, roi_right - roi_x, roi_bottom - roi_y
 
 
 def update_history(history, center_x, center_y):
@@ -414,10 +458,30 @@ try:
                 roi=detection_roi,
                 threshold=DETECTION_RECT_THRESHOLD,
             )
-        selected, border_pair = choose_rectangle(
+        primary_selected, border_pair = choose_rectangle(
             rects, DETECTION_DOWNSCALE
         )
+        selected = primary_selected
+        inner_search_roi = None
+        inner_rects = None
+        if selected is not None and border_pair is None:
+            inner_search_roi = make_inner_search_roi(
+                selected, gray.width(), gray.height()
+            )
+            if inner_search_roi is not None:
+                inner_rects = gray.find_rects(
+                    roi=inner_search_roi,
+                    threshold=INNER_RECT_THRESHOLD,
+                )
+                pair_selected, pair = choose_rectangle(
+                    rects, DETECTION_DOWNSCALE, inner_rects
+                )
+                if pair is not None:
+                    selected = pair_selected
+                    border_pair = pair
         # 几何结果已经复制了角点和强度，不再依赖检测图，尽早释放缓冲。
+        if inner_rects is not None:
+            del inner_rects
         del rects
         del gray
         detect_done_us = time.ticks_us()
@@ -498,6 +562,16 @@ try:
             last_lost_send_ms = time.ticks_ms()
 
         if draw_preview:
+            if inner_search_roi is not None:
+                inner_x, inner_y, inner_w, inner_h = inner_search_roi
+                img.draw_rectangle(
+                    inner_x * DETECTION_DOWNSCALE,
+                    inner_y * DETECTION_DOWNSCALE,
+                    inner_w * DETECTION_DOWNSCALE,
+                    inner_h * DETECTION_DOWNSCALE,
+                    color=(255, 80, 200),
+                    thickness=1,
+                )
             if detection_roi is not None:
                 roi_x, roi_y, roi_w, roi_h = detection_roi
                 img.draw_rectangle(
