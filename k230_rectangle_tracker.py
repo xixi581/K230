@@ -64,6 +64,8 @@ LOST_SEND_INTERVAL_MS = 250
 # 预览不会影响识别频率。降低刷新率可减少 USB 压缩、图像复制和 LCD 传输开销。
 IDE_PREVIEW_EVERY_N_FRAMES = 5
 LCD_PREVIEW_EVERY_N_FRAMES = 3
+# 垃圾回收避开预览帧，防止 GC、IDE 压缩和 LCD 复制叠在同一帧。
+GC_INTERVAL_FRAMES = 10
 
 # 每隔一段时间输出各阶段平均耗时，便于在 K230 上定位实际瓶颈。
 PERF_ENABLED = True
@@ -318,6 +320,7 @@ try:
     perf_frame_count = 0
     # capture、preprocess、detect/select、logic/draw、preview、total
     perf_totals_us = [0, 0, 0, 0, 0, 0]
+    last_gc_frame = 0
 
     while True:
         clock.tick()
@@ -338,7 +341,8 @@ try:
             DETECTION_DOWNSCALE, DETECTION_DOWNSCALE
         )
         gray = gray.to_grayscale(copy=False)
-        gray.gaussian(1)
+        # find_rects 本身基于边缘；取消全图高斯可减少预处理耗时，
+        # 同时避免粗边框的内外边缘在 320x320 检测图上进一步融合。
         preprocess_done_us = time.ticks_us()
         # 矩形周长随缩小比例下降，检测强度门限也按比例缩放。
         rects = gray.find_rects(threshold=DETECTION_RECT_THRESHOLD)
@@ -422,9 +426,13 @@ try:
         logic_done_us = time.ticks_us()
 
         # 识别每帧运行，IDE 和 LCD 仅按设定频率刷新并保持上一幅画面。
-        if draw_preview:
-            # 在创建 IDE/LCD 预览副本前回收检测阶段的临时图像。
+        if (
+            not draw_preview
+            and frame_index - last_gc_frame >= GC_INTERVAL_FRAMES
+        ):
+            # 定期回收检测图，但不与 IDE/LCD 的重负载预览叠加。
             gc.collect()
+            last_gc_frame = frame_index
         if send_ide_preview:
             img.compressed_for_ide()
         if show_lcd_preview:
