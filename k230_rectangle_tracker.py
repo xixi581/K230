@@ -13,6 +13,7 @@ K230 矩形边框/中心识别 + UART2 坐标发送（最初可预览版本）
 CHECKSUM = 第 3~14 字节之和取低 8 位；STATUS bit0=稳定有效。
 """
 
+import gc
 import math
 import os
 import time
@@ -166,7 +167,6 @@ def rect_geometry(rect, coordinate_scale=1):
     short_side = min(lengths)
     long_side = max(lengths)
     return {
-        "rect": rect,
         "corners": corners,
         "cx": center_x,
         "cy": center_y,
@@ -331,9 +331,13 @@ try:
         img = sensor.snapshot(chn=CAM_CHN_ID_0)
         capture_done_us = time.ticks_us()
 
-        # 检测图缩小后再滤波；find_rects 只需处理原来 1/4 的像素。
-        gray = img.to_grayscale(copy=True)
-        gray.midpoint_pool(DETECTION_DOWNSCALE, DETECTION_DOWNSCALE)
+        # 不在灰度堆图上原地 midpoint_pool：部分 K230 固件中，这种组合
+        # 会影响摄像头帧缓冲，主循环仍运行但 IDE/LCD 预览变成黑色。
+        # midpoint_pooled 返回独立的低分辨率图，原始 img 始终只用于预览。
+        gray = img.midpoint_pooled(
+            DETECTION_DOWNSCALE, DETECTION_DOWNSCALE
+        )
+        gray = gray.to_grayscale(copy=False)
         gray.gaussian(1)
         preprocess_done_us = time.ticks_us()
         # 矩形周长随缩小比例下降，检测强度门限也按比例缩放。
@@ -341,6 +345,9 @@ try:
         selected, border_pair = choose_rectangle(
             rects, DETECTION_DOWNSCALE
         )
+        # 几何结果已经复制了角点和强度，不再依赖检测图，尽早释放缓冲。
+        del rects
+        del gray
         detect_done_us = time.ticks_us()
 
         stable = False
@@ -415,6 +422,9 @@ try:
         logic_done_us = time.ticks_us()
 
         # 识别每帧运行，IDE 和 LCD 仅按设定频率刷新并保持上一幅画面。
+        if draw_preview:
+            # 在创建 IDE/LCD 预览副本前回收检测阶段的临时图像。
+            gc.collect()
         if send_ide_preview:
             img.compressed_for_ide()
         if show_lcd_preview:
