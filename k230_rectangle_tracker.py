@@ -61,6 +61,12 @@ MAX_SINGLE_JUMP_PX = 45
 SEND_INTERVAL_MS = 80
 LOST_SEND_INTERVAL_MS = 250
 
+# 动态 ROI：找到目标后缩小搜索范围，漏检时下一帧立即全图重捕获。
+TRACK_ROI_MARGIN_PX = 100
+TRACK_ROI_MARGIN_RATIO = 0.50
+MAX_ROI_PREDICTION_PX = 120
+FULL_SEARCH_INTERVAL_MS = 1500
+
 # 预览不会影响识别频率。降低刷新率可减少 USB 压缩、图像复制和 LCD 传输开销。
 IDE_PREVIEW_EVERY_N_FRAMES = 5
 LCD_PREVIEW_EVERY_N_FRAMES = 3
@@ -261,6 +267,42 @@ def draw_geometry(img, geometry, color, thickness=3):
         )
 
 
+def make_detection_roi(geometry, velocity_x, velocity_y, image_w, image_h):
+    """根据上一帧边框和运动速度生成低分辨率检测 ROI。"""
+    corners = geometry["corners"]
+    left = min(point[0] for point in corners)
+    right = max(point[0] for point in corners)
+    top = min(point[1] for point in corners)
+    bottom = max(point[1] for point in corners)
+    target_size = max(right - left, bottom - top)
+    margin = max(
+        TRACK_ROI_MARGIN_PX,
+        int(target_size * TRACK_ROI_MARGIN_RATIO),
+    )
+    predicted_x = clamp(
+        velocity_x, -MAX_ROI_PREDICTION_PX, MAX_ROI_PREDICTION_PX
+    )
+    predicted_y = clamp(
+        velocity_y, -MAX_ROI_PREDICTION_PX, MAX_ROI_PREDICTION_PX
+    )
+
+    full_left = max(0, int(left + predicted_x - margin))
+    full_top = max(0, int(top + predicted_y - margin))
+    full_right = min(IMAGE_W, int(right + predicted_x + margin + 1))
+    full_bottom = min(IMAGE_H, int(bottom + predicted_y + margin + 1))
+    scale = DETECTION_DOWNSCALE
+    roi_x = full_left // scale
+    roi_y = full_top // scale
+    roi_right = min(image_w, (full_right + scale - 1) // scale)
+    roi_bottom = min(image_h, (full_bottom + scale - 1) // scale)
+    return (
+        roi_x,
+        roi_y,
+        max(1, roi_right - roi_x),
+        max(1, roi_bottom - roi_y),
+    )
+
+
 def update_history(history, center_x, center_y):
     """通过多帧中值和位置极差判断中心是否稳定。"""
     if history:
@@ -321,6 +363,10 @@ try:
     # capture、preprocess、detect/select、logic/draw、preview、total
     perf_totals_us = [0, 0, 0, 0, 0, 0]
     last_gc_frame = 0
+    tracking_geometry = None
+    tracking_velocity_x = 0.0
+    tracking_velocity_y = 0.0
+    last_full_search_ms = time.ticks_ms()
 
     while True:
         clock.tick()
@@ -345,7 +391,29 @@ try:
         # 同时避免粗边框的内外边缘在 320x320 检测图上进一步融合。
         preprocess_done_us = time.ticks_us()
         # 矩形周长随缩小比例下降，检测强度门限也按比例缩放。
-        rects = gray.find_rects(threshold=DETECTION_RECT_THRESHOLD)
+        search_ms = time.ticks_ms()
+        full_search = (
+            tracking_geometry is None
+            or time.ticks_diff(
+                search_ms, last_full_search_ms
+            ) >= FULL_SEARCH_INTERVAL_MS
+        )
+        detection_roi = None
+        if full_search:
+            rects = gray.find_rects(threshold=DETECTION_RECT_THRESHOLD)
+            last_full_search_ms = search_ms
+        else:
+            detection_roi = make_detection_roi(
+                tracking_geometry,
+                tracking_velocity_x,
+                tracking_velocity_y,
+                gray.width(),
+                gray.height(),
+            )
+            rects = gray.find_rects(
+                roi=detection_roi,
+                threshold=DETECTION_RECT_THRESHOLD,
+            )
         selected, border_pair = choose_rectangle(
             rects, DETECTION_DOWNSCALE
         )
@@ -356,6 +424,20 @@ try:
 
         stable = False
         if selected:
+            if tracking_geometry is not None:
+                delta_x = selected["cx"] - tracking_geometry["cx"]
+                delta_y = selected["cy"] - tracking_geometry["cy"]
+                tracking_velocity_x = (
+                    tracking_velocity_x * 0.45 + delta_x * 0.55
+                )
+                tracking_velocity_y = (
+                    tracking_velocity_y * 0.45 + delta_y * 0.55
+                )
+            else:
+                tracking_velocity_x = 0.0
+                tracking_velocity_y = 0.0
+            tracking_geometry = selected
+
             stable, center_x, center_y, quality = update_history(
                 history, selected["cx"], selected["cy"]
             )
@@ -396,6 +478,9 @@ try:
                 last_send_ms = time.ticks_ms()
         else:
             history[:] = []
+            tracking_geometry = None
+            tracking_velocity_x = 0.0
+            tracking_velocity_y = 0.0
             if draw_preview:
                 img.draw_string_advanced(
                     8, 8, 24, "RECT LOST", color=(255, 0, 0)
@@ -413,6 +498,16 @@ try:
             last_lost_send_ms = time.ticks_ms()
 
         if draw_preview:
+            if detection_roi is not None:
+                roi_x, roi_y, roi_w, roi_h = detection_roi
+                img.draw_rectangle(
+                    roi_x * DETECTION_DOWNSCALE,
+                    roi_y * DETECTION_DOWNSCALE,
+                    roi_w * DETECTION_DOWNSCALE,
+                    roi_h * DETECTION_DOWNSCALE,
+                    color=(80, 160, 255),
+                    thickness=2,
+                )
             img.draw_cross(
                 TARGET_X, TARGET_Y,
                 color=(255, 0, 255), size=12, thickness=2,
