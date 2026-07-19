@@ -60,8 +60,12 @@ MIN_SHORT_LONG_RATIO = 0.12
 # 多帧稳定判据。
 FILTER_WINDOW = 7
 MIN_STABLE_SAMPLES = 5
-MAX_CENTER_SPREAD_PX = 4
+# 镜头移动时允许中心持续变化，但相对恒速轨迹的残差必须足够小。
+MAX_TRACK_RESIDUAL_PX = 6
 MAX_SINGLE_JUMP_PX = 45
+BORDER_CONFIDENCE_MAX = 6
+BORDER_CONFIDENCE_REQUIRED = 3
+TARGET_ASSOCIATION_RADIUS_PX = 200
 SEND_INTERVAL_MS = 80
 LOST_SEND_INTERVAL_MS = 250
 
@@ -89,16 +93,6 @@ uart = None
 def clamp(value, low, high):
     """把数值限制在 low 到 high 之间。"""
     return low if value < low else high if value > high else value
-
-
-def median(values):
-    """求中位数，用来抑制偶发误识别。"""
-    data = sorted(values)
-    count = len(data)
-    middle = count // 2
-    if count & 1:
-        return data[middle]
-    return (data[middle - 1] + data[middle]) / 2
 
 
 def signed16_bytes(value):
@@ -239,8 +233,13 @@ def nested_border_score(outer, inner):
     return 0
 
 
-def choose_rectangle(rects, coordinate_scale=1, extra_inner_rects=None):
-    """选择最可信的矩形，优先选择同心内外边框。"""
+def choose_rectangle(
+    rects,
+    coordinate_scale=1,
+    extra_inner_rects=None,
+    expected_center=None,
+):
+    """按几何质量和预测位置选择矩形，优先选择同心内外边框。"""
     candidates = []
     for rect in rects:
         geometry = rect_geometry(rect, coordinate_scale)
@@ -253,6 +252,17 @@ def choose_rectangle(rects, coordinate_scale=1, extra_inner_rects=None):
                 candidates.append(geometry)
     if not candidates:
         return None, None
+
+    if expected_center is not None:
+        association_limit_sq = TARGET_ASSOCIATION_RADIUS_PX ** 2
+        candidates = [
+            item for item in candidates
+            if distance_sq(
+                (item["cx"], item["cy"]), expected_center
+            ) <= association_limit_sq
+        ]
+        if not candidates:
+            return None, None
 
     candidates.sort(
         key=lambda item: item["magnitude"] + item["area"] * 0.03,
@@ -347,12 +357,55 @@ def make_inner_search_roi(outer, image_w, image_h):
     return roi_x, roi_y, roi_right - roi_x, roi_bottom - roi_y
 
 
+def outer_and_inner(border_pair):
+    """按面积返回内外框，避免依赖 find_rects 的返回顺序。"""
+    first, second = border_pair
+    if first["area"] >= second["area"]:
+        return first, second
+    return second, first
+
+
+def project_held_inner(border_pair, current_outer):
+    """把最近确认的内框按当前外框的平移和缩放短时投影。"""
+    previous_outer, previous_inner = outer_and_inner(border_pair)
+    if previous_outer["area"] <= 0:
+        return None
+    scale = math.sqrt(current_outer["area"] / previous_outer["area"])
+    corners = [
+        (
+            current_outer["cx"]
+            + (point[0] - previous_outer["cx"]) * scale,
+            current_outer["cy"]
+            + (point[1] - previous_outer["cy"]) * scale,
+        )
+        for point in previous_inner["corners"]
+    ]
+    return {
+        "corners": corners,
+        "bounds": (
+            min(point[0] for point in corners),
+            min(point[1] for point in corners),
+            max(point[0] for point in corners),
+            max(point[1] for point in corners),
+        ),
+        "cx": current_outer["cx"],
+        "cy": current_outer["cy"],
+        "area": previous_inner["area"] * scale * scale,
+        "short_long": previous_inner["short_long"],
+        "max_angle_cos": previous_inner["max_angle_cos"],
+        "magnitude": previous_inner["magnitude"],
+    }
+
+
 def update_history(history, center_x, center_y):
-    """通过多帧中值和位置极差判断中心是否稳定。"""
-    if history:
+    """用恒速轨迹拟合过滤抖动，并允许镜头平滑移动。"""
+    if len(history) >= 2:
+        previous_x, previous_y = history[-2]
         last_x, last_y = history[-1]
+        predicted_x = last_x + (last_x - previous_x)
+        predicted_y = last_y + (last_y - previous_y)
         if distance_sq(
-            (center_x, center_y), (last_x, last_y)
+            (center_x, center_y), (predicted_x, predicted_y)
         ) > MAX_SINGLE_JUMP_PX ** 2:
             history[:] = []
     history.append((center_x, center_y))
@@ -361,13 +414,37 @@ def update_history(history, center_x, center_y):
 
     if len(history) < MIN_STABLE_SAMPLES:
         return False, center_x, center_y, 0
-    xs = [point[0] for point in history]
-    ys = [point[1] for point in history]
-    filtered_x = median(xs)
-    filtered_y = median(ys)
-    spread = max(max(xs) - min(xs), max(ys) - min(ys))
-    stable = spread <= MAX_CENTER_SPREAD_PX
-    quality = int(clamp(100 - spread * 15, 0, 100)) if stable else 0
+    count = len(history)
+    mean_t = (count - 1) * 0.5
+    mean_x = sum(point[0] for point in history) / count
+    mean_y = sum(point[1] for point in history) / count
+    denominator = sum(
+        (index - mean_t) ** 2 for index in range(count)
+    )
+    slope_x = sum(
+        (index - mean_t) * (point[0] - mean_x)
+        for index, point in enumerate(history)
+    ) / denominator
+    slope_y = sum(
+        (index - mean_t) * (point[1] - mean_y)
+        for index, point in enumerate(history)
+    ) / denominator
+    filtered_x = mean_x + slope_x * (count - 1 - mean_t)
+    filtered_y = mean_y + slope_y * (count - 1 - mean_t)
+
+    max_residual = 0.0
+    for index, point in enumerate(history):
+        fitted_x = mean_x + slope_x * (index - mean_t)
+        fitted_y = mean_y + slope_y * (index - mean_t)
+        max_residual = max(
+            max_residual,
+            abs(point[0] - fitted_x),
+            abs(point[1] - fitted_y),
+        )
+    stable = max_residual <= MAX_TRACK_RESIDUAL_PX
+    quality = int(
+        clamp(100 - max_residual * 10, 0, 100)
+    ) if stable else 0
     return stable, filtered_x, filtered_y, quality
 
 
@@ -411,6 +488,8 @@ try:
     tracking_velocity_x = 0.0
     tracking_velocity_y = 0.0
     last_full_search_ms = time.ticks_ms()
+    border_confidence = 0
+    confirmed_border_pair = None
 
     while True:
         clock.tick()
@@ -458,8 +537,24 @@ try:
                 roi=detection_roi,
                 threshold=DETECTION_RECT_THRESHOLD,
             )
+        expected_center = None
+        if tracking_geometry is not None:
+            expected_center = (
+                tracking_geometry["cx"] + clamp(
+                    tracking_velocity_x,
+                    -MAX_ROI_PREDICTION_PX,
+                    MAX_ROI_PREDICTION_PX,
+                ),
+                tracking_geometry["cy"] + clamp(
+                    tracking_velocity_y,
+                    -MAX_ROI_PREDICTION_PX,
+                    MAX_ROI_PREDICTION_PX,
+                ),
+            )
         primary_selected, border_pair = choose_rectangle(
-            rects, DETECTION_DOWNSCALE
+            rects,
+            DETECTION_DOWNSCALE,
+            expected_center=expected_center,
         )
         selected = primary_selected
         inner_search_roi = None
@@ -474,7 +569,10 @@ try:
                     threshold=INNER_RECT_THRESHOLD,
                 )
                 pair_selected, pair = choose_rectangle(
-                    rects, DETECTION_DOWNSCALE, inner_rects
+                    rects,
+                    DETECTION_DOWNSCALE,
+                    inner_rects,
+                    expected_center,
                 )
                 if pair is not None:
                     selected = pair_selected
@@ -502,13 +600,41 @@ try:
                 tracking_velocity_y = 0.0
             tracking_geometry = selected
 
-            stable, center_x, center_y, quality = update_history(
+            motion_stable, center_x, center_y, motion_quality = update_history(
                 history, selected["cx"], selected["cy"]
             )
+            held_inner = None
+            if border_pair is not None:
+                border_confidence = min(
+                    BORDER_CONFIDENCE_MAX, border_confidence + 2
+                )
+                confirmed_border_pair = border_pair
+                border_state = "PAIR"
+            else:
+                border_confidence = max(0, border_confidence - 1)
+                if confirmed_border_pair is not None and border_confidence > 0:
+                    held_inner = project_held_inner(
+                        confirmed_border_pair, selected
+                    )
+                    border_state = "HOLD"
+                else:
+                    confirmed_border_pair = None
+                    border_state = "OUTER"
+            border_confirmed = (
+                border_confidence >= BORDER_CONFIDENCE_REQUIRED
+            )
+            stable = motion_stable and border_confirmed
+            quality = min(
+                motion_quality,
+                40 + border_confidence * 10,
+            ) if stable else 0
             if draw_preview:
                 if border_pair:
                     draw_geometry(img, border_pair[0], (255, 255, 0), 2)
                     draw_geometry(img, border_pair[1], (255, 255, 0), 2)
+                elif held_inner is not None:
+                    draw_geometry(img, selected, (255, 255, 0), 2)
+                    draw_geometry(img, held_inner, (80, 200, 255), 2)
                 else:
                     draw_geometry(img, selected, (255, 255, 0), 2)
 
@@ -519,9 +645,11 @@ try:
                 )
                 img.draw_string_advanced(
                     8, 8, 24,
-                    "center=({}, {}) {}".format(
+                    "center=({}, {}) {} {} C{}".format(
                         int(center_x), int(center_y),
                         "STABLE" if stable else "WAIT",
+                        border_state,
+                        border_confidence,
                     ),
                     color=color,
                 )
@@ -545,6 +673,8 @@ try:
             tracking_geometry = None
             tracking_velocity_x = 0.0
             tracking_velocity_y = 0.0
+            border_confidence = 0
+            confirmed_border_pair = None
             if draw_preview:
                 img.draw_string_advanced(
                     8, 8, 24, "RECT LOST", color=(255, 0, 0)
